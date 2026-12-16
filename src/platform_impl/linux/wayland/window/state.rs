@@ -246,6 +246,11 @@ pub struct WindowState {
     /// Whether we should decorate the frame.
     decorate: bool,
 
+    /// The shadow band, in logical pixels, the application draws around its own frame
+    /// (`WindowExtWayland::set_client_inset`). Applies only while the window floats without
+    /// winit's frame; see [`Self::client_inset`].
+    client_inset: u32,
+
     /// Min size.
     min_inner_size: LogicalSize<u32>,
     max_inner_size: Option<LogicalSize<u32>>,
@@ -326,6 +331,7 @@ impl WindowState {
             selected_cursor: Default::default(),
             cursor_visible: true,
             decorate: true,
+            client_inset: 0,
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
@@ -474,6 +480,10 @@ impl WindowState {
 
         let stateless = Self::is_stateless(&configure);
 
+        // The compositor sizes the window geometry, inside the shadow band; the surface has the
+        // band around it.
+        let band = 2 * self.inset_for(&configure);
+
         let (mut new_size, constrain) = if let Some(frame) = self.frame.as_mut() {
             // Configure the window states.
             frame.update_state(configure.state);
@@ -483,14 +493,16 @@ impl WindowState {
                     let (width, height) = frame.subtract_borders(width, height);
                     let width = width.map(|w| w.get()).unwrap_or(1);
                     let height = height.map(|h| h.get()).unwrap_or(1);
-                    ((width, height).into(), false)
+                    ((width + band, height + band).into(), false)
                 },
                 (..) if stateless => (self.stateless_size, true),
                 _ => (self.size, true),
             }
         } else {
             match configure.new_size {
-                (Some(width), Some(height)) => ((width.get(), height.get()).into(), false),
+                (Some(width), Some(height)) => {
+                    ((width.get() + band, height.get() + band).into(), false)
+                },
                 _ if stateless => (self.stateless_size, true),
                 _ => (self.size, true),
             }
@@ -586,6 +598,41 @@ impl WindowState {
         } else {
             configure_bounds
         }
+    }
+
+    /// The shadow band in effect, in logical pixels: the requested band while the window
+    /// floats without winit's frame, otherwise 0.
+    pub fn client_inset(&self) -> u32 {
+        match self.last_configure.as_ref() {
+            Some(configure) => self.inset_for(configure),
+            None if self.shows_frame() => 0,
+            None => self.client_inset,
+        }
+    }
+
+    /// Ask for a shadow band of `inset` logical pixels. The surface keeps its size, so the
+    /// window's visible edge moves in by the band. Returns whether anything changed.
+    pub fn set_client_inset(&mut self, inset: u32) -> bool {
+        if inset == self.client_inset {
+            return false;
+        }
+        self.client_inset = inset;
+        self.resize(self.size);
+        true
+    }
+
+    /// The band for a window in the state `configure` describes.
+    fn inset_for(&self, configure: &WindowConfigure) -> u32 {
+        if Self::is_stateless(configure) && !self.shows_frame() {
+            self.client_inset
+        } else {
+            0
+        }
+    }
+
+    /// Whether winit's own frame (client-side decorations) is drawn.
+    fn shows_frame(&self) -> bool {
+        self.frame.as_ref().is_some_and(|frame| !frame.is_hidden())
     }
 
     #[inline]
@@ -865,6 +912,7 @@ impl WindowState {
         } else {
             ((0, 0), self.size)
         };
+        let ((x, y), outer_size) = inset_geometry((x, y), outer_size, self.client_inset());
 
         // Reload the hint.
         self.reload_transparency_hint();
@@ -1684,6 +1732,24 @@ impl From<ResizeDirection> for XdgResizeEdge {
     }
 }
 
+/// The window geometry inside a shadow band `inset` logical pixels wide around a surface at
+/// `location` of `size`: the band comes off every side, leaving at least one pixel.
+fn inset_geometry(
+    location: (i32, i32),
+    size: LogicalSize<u32>,
+    inset: u32,
+) -> ((i32, i32), LogicalSize<u32>) {
+    if inset == 0 {
+        return (location, size);
+    }
+    let inner = |length: u32| length.saturating_sub(2 * inset).max(1);
+    let offset = i32::try_from(inset).unwrap_or(i32::MAX);
+    (
+        (location.0.saturating_add(offset), location.1.saturating_add(offset)),
+        (inner(size.width), inner(size.height)).into(),
+    )
+}
+
 // NOTE: Rust doesn't allow `From<Option<Theme>>`.
 #[cfg(feature = "sctk-adwaita")]
 fn into_sctk_adwaita_config(theme: Option<Theme>) -> sctk_adwaita::FrameConfig {
@@ -1728,5 +1794,31 @@ mod frame_callback_tests {
         for state in [FrameCallbackState::None, FrameCallbackState::Received] {
             assert!(frame_callback_lost(state, Some(at), true, later).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod client_inset_tests {
+    use super::*;
+
+    #[test]
+    fn the_window_edge_lies_inside_the_band() {
+        let size = LogicalSize::new(800, 600);
+        let ((x, y), inner) = inset_geometry((0, 0), size, 12);
+        assert!(x > 0 && y > 0, "the edge moves in from the surface's corner");
+        assert!(x as u32 + inner.width < size.width && y as u32 + inner.height < size.height);
+        assert_eq!(size.width - inner.width, 2 * x as u32, "the band comes off both sides");
+    }
+
+    #[test]
+    fn without_a_band_the_geometry_is_the_surface() {
+        let size = LogicalSize::new(800, 600);
+        assert_eq!(inset_geometry((3, 4), size, 0), ((3, 4), size));
+    }
+
+    #[test]
+    fn a_surface_smaller_than_its_band_keeps_a_pixel() {
+        let (_, inner) = inset_geometry((0, 0), LogicalSize::new(10, 10), 12);
+        assert!(inner.width >= 1 && inner.height >= 1);
     }
 }
