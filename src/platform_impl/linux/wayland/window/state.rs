@@ -244,6 +244,11 @@ pub struct WindowState {
     /// Whether we should decorate the frame.
     decorate: bool,
 
+    /// The shadow band, in logical pixels, the application draws around its own frame
+    /// (`WindowExtWayland::set_client_inset`). Applies only while the window floats without
+    /// winit's frame; see [`Self::client_inset`].
+    client_inset: u32,
+
     /// Min size.
     min_inner_size: LogicalSize<u32>,
     max_inner_size: Option<LogicalSize<u32>>,
@@ -313,6 +318,7 @@ impl WindowState {
             selected_cursor: Default::default(),
             cursor_visible: true,
             decorate: true,
+            client_inset: 0,
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
@@ -433,6 +439,10 @@ impl WindowState {
 
         let stateless = Self::is_stateless(&configure);
 
+        // The compositor sizes the window geometry, inside the shadow band; the surface has the
+        // band around it.
+        let band = 2 * self.inset_for(&configure);
+
         let (mut new_size, constrain) = if let Some(frame) = self.frame.as_mut() {
             // Configure the window states.
             frame.update_state(configure.state);
@@ -442,14 +452,16 @@ impl WindowState {
                     let (width, height) = frame.subtract_borders(width, height);
                     let width = width.map(|w| w.get()).unwrap_or(1);
                     let height = height.map(|h| h.get()).unwrap_or(1);
-                    ((width, height).into(), false)
+                    ((width + band, height + band).into(), false)
                 },
                 (..) if stateless => (self.stateless_size, true),
                 _ => (self.size, true),
             }
         } else {
             match configure.new_size {
-                (Some(width), Some(height)) => ((width.get(), height.get()).into(), false),
+                (Some(width), Some(height)) => {
+                    ((width.get() + band, height.get() + band).into(), false)
+                },
                 _ if stateless => (self.stateless_size, true),
                 _ => (self.size, true),
             }
@@ -545,6 +557,41 @@ impl WindowState {
         } else {
             configure_bounds
         }
+    }
+
+    /// The shadow band in effect, in logical pixels: the requested band while the window
+    /// floats without winit's frame, otherwise 0.
+    pub fn client_inset(&self) -> u32 {
+        match self.last_configure.as_ref() {
+            Some(configure) => self.inset_for(configure),
+            None if self.shows_frame() => 0,
+            None => self.client_inset,
+        }
+    }
+
+    /// Ask for a shadow band of `inset` logical pixels. The surface keeps its size, so the
+    /// window's visible edge moves in by the band. Returns whether anything changed.
+    pub fn set_client_inset(&mut self, inset: u32) -> bool {
+        if inset == self.client_inset {
+            return false;
+        }
+        self.client_inset = inset;
+        self.resize(self.size);
+        true
+    }
+
+    /// The band for a window in the state `configure` describes.
+    fn inset_for(&self, configure: &WindowConfigure) -> u32 {
+        if Self::is_stateless(configure) && !self.shows_frame() {
+            self.client_inset
+        } else {
+            0
+        }
+    }
+
+    /// Whether winit's own frame (client-side decorations) is drawn.
+    fn shows_frame(&self) -> bool {
+        self.frame.as_ref().is_some_and(|frame| !frame.is_hidden())
     }
 
     #[inline]
@@ -823,6 +870,16 @@ impl WindowState {
             (frame.location(), frame.add_borders(self.size.width, self.size.height).into())
         } else {
             ((0, 0), self.size)
+        };
+        let inset = self.client_inset();
+        let ((x, y), outer_size): ((i32, i32), LogicalSize<u32>) = if inset > 0 {
+            let inner = |length: u32| length.saturating_sub(2 * inset).max(1);
+            (
+                (x + inset as i32, y + inset as i32),
+                (inner(outer_size.width), inner(outer_size.height)).into(),
+            )
+        } else {
+            ((x, y), outer_size)
         };
 
         // Reload the hint.
