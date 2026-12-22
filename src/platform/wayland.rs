@@ -387,10 +387,11 @@ pub trait WindowExtWayland {
     /// geometry), so it snaps, tiles, maximizes and places the window by its visible edge, and
     /// the sizes it asks for get the band added back: [`Window::inner_size`] keeps including the
     /// band, where the application paints its shadow. The minimum and maximum sizes the
-    /// compositor is given, and the bounds it suggests, are the window's without the band. Read [`Self::client_inset`] for the band in
-    /// effect; it is 0 while the window is maximized, fullscreen or tiled, or shows winit's own
-    /// frame, and then nothing should be painted there. Pointer input over the band still goes
-    /// to the window, so it can start an interactive resize there.
+    /// compositor is given, and the bounds it suggests, are the window's without the band. Read
+    /// [`Self::client_inset`] for the band in effect; it is 0 while the window is maximized,
+    /// fullscreen or tiled, or shows winit's own frame, and then nothing should be painted there.
+    /// Pointer input over the band still goes to the window, so it can start an interactive resize
+    /// there.
     ///
     /// The default is 0. X11 ignores it.
     ///

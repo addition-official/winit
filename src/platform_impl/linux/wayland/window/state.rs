@@ -596,18 +596,18 @@ impl WindowState {
             None => (None, None),
         };
 
-        if let Some(frame) = self.frame.as_ref() {
+        let bounds = if let Some(frame) = self.frame.as_ref() {
             let (width, height) = frame.subtract_borders(
                 configure_bounds.0.unwrap_or(NonZeroU32::new(1).unwrap()),
                 configure_bounds.1.unwrap_or(NonZeroU32::new(1).unwrap()),
             );
             (configure_bounds.0.and(width), configure_bounds.1.and(height))
         } else {
-            // The bounds are for the window geometry, inside the shadow band.
-            let band = 2 * self.inset_for(configure);
-            let add = |bound: Option<NonZeroU32>| bound.map(|b| b.saturating_add(band));
-            (add(configure_bounds.0), add(configure_bounds.1))
-        }
+            configure_bounds
+        };
+        // The bounds are for the window geometry, inside the shadow band. The band is 0 while
+        // winit's frame shows, and a hidden frame takes nothing off.
+        bounds_with_band(bounds, self.inset_for(configure))
     }
 
     /// The shadow band in effect, in logical pixels: the requested band while the window
@@ -1769,16 +1769,31 @@ fn inset_geometry(
     )
 }
 
+/// What a shadow band `band` wide on each side adds to a length: twice the band, saturating.
+fn band_span(band: u32) -> u32 {
+    band.saturating_mul(2)
+}
+
 /// The surface size around a window geometry of `size`: a shadow band `band` wide on each side.
 fn with_band(size: LogicalSize<u32>, band: u32) -> LogicalSize<u32> {
-    let grow = |length: u32| length.saturating_add(band.saturating_mul(2));
+    let grow = |length: u32| length.saturating_add(band_span(band));
     (grow(size.width), grow(size.height)).into()
+}
+
+/// The surface bounds around the window geometry `bounds` the compositor suggests: the band added
+/// on each side, as [`with_band`] does for a size. A missing bound stays missing.
+fn bounds_with_band(
+    bounds: (Option<NonZeroU32>, Option<NonZeroU32>),
+    band: u32,
+) -> (Option<NonZeroU32>, Option<NonZeroU32>) {
+    let grow = |bound: Option<NonZeroU32>| bound.map(|b| b.saturating_add(band_span(band)));
+    (grow(bounds.0), grow(bounds.1))
 }
 
 /// The window geometry's size inside a surface of `size` with a shadow band `band` wide on each
 /// side, at least one pixel: the inverse of [`with_band`].
 fn without_band(size: LogicalSize<u32>, band: u32) -> LogicalSize<u32> {
-    let shrink = |length: u32| length.saturating_sub(band.saturating_mul(2)).max(1);
+    let shrink = |length: u32| length.saturating_sub(band_span(band)).max(1);
     (shrink(size.width), shrink(size.height)).into()
 }
 
@@ -1891,6 +1906,29 @@ mod client_inset_tests {
         // Without a band, limits and sizes pass through unchanged.
         assert_eq!(without_band(limit, 0), limit);
         assert_eq!(with_band(limit, 0), limit);
+    }
+
+    #[test]
+    fn suggested_bounds_get_the_band_as_sizes_do() {
+        let band = 12;
+        let bound = |n: u32| NonZeroU32::new(n);
+        let (width, height) = bounds_with_band((bound(1280), bound(720)), band);
+        // A bound is for the geometry: the surface it allows is the size `with_band` gives.
+        let surface = with_band(LogicalSize::new(1280, 720), band);
+        assert_eq!((width, height), (bound(surface.width), bound(surface.height)));
+        assert_eq!(without_band(surface, band), LogicalSize::new(1280, 720));
+        // A side without a bound stays without one, and no band leaves the bounds as they are.
+        assert_eq!(bounds_with_band((bound(1280), None), band).1, None);
+        assert_eq!(bounds_with_band((bound(1280), bound(720)), 0), (bound(1280), bound(720)));
+    }
+
+    #[test]
+    fn bounds_arithmetic_does_not_overflow() {
+        let bound = |n: u32| NonZeroU32::new(n);
+        for band in [u32::MAX / 2, u32::MAX / 2 + 1, u32::MAX] {
+            let (width, height) = bounds_with_band((bound(1), bound(u32::MAX)), band);
+            assert_eq!((width, height), (bound(u32::MAX), bound(u32::MAX)), "a band of {band}");
+        }
     }
 
     #[test]
