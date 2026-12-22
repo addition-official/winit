@@ -578,12 +578,29 @@ impl WindowState {
             self.send_size_limits();
         }
 
-        if state_change_requires_resize || new_size != self.inner_size() {
+        let resized = if state_change_requires_resize || new_size != self.inner_size() {
             self.resize(new_size);
             true
         } else {
             false
+        };
+        if test_log() {
+            let configure = self.last_configure.as_ref().unwrap();
+            eprintln!(
+                "[client-inset] configure: maximized={} fullscreen={} tiled={} \
+                 suggested_size={:?} suggested_bounds={:?} -> inset={} surface={}x{} resized={}",
+                configure.is_maximized(),
+                configure.is_fullscreen(),
+                configure.is_tiled(),
+                configure.new_size,
+                configure.suggested_bounds,
+                self.client_inset(),
+                self.size.width,
+                self.size.height,
+                resized,
+            );
         }
+        resized
     }
 
     /// Compute the bounds for the inner size of the surface.
@@ -935,6 +952,18 @@ impl WindowState {
             outer_size.width as i32,
             outer_size.height as i32,
         );
+        if test_log() {
+            eprintln!(
+                "[client-inset] geometry: surface={}x{} window_geometry=({}, {}) {}x{} inset={}",
+                self.size.width,
+                self.size.height,
+                x,
+                y,
+                outer_size.width,
+                outer_size.height,
+                self.client_inset(),
+            );
+        }
 
         // Update the target viewport, this is used if and only if fractional scaling is in use.
         if let Some(viewport) = self.viewport.as_ref() {
@@ -1072,6 +1101,16 @@ impl WindowState {
         let band = self.client_inset();
         self.window.set_min_size(Some(without_band(self.min_inner_size, band).into()));
         self.window.set_max_size(self.max_inner_size.map(|size| without_band(size, band).into()));
+        if test_log() {
+            eprintln!(
+                "[client-inset] size limits: min={:?} max={:?} (inner min={:?} max={:?}, inset={})",
+                without_band(self.min_inner_size, band),
+                self.max_inner_size.map(|size| without_band(size, band)),
+                self.min_inner_size,
+                self.max_inner_size,
+                band,
+            );
+        }
     }
 
     /// Set the CSD theme.
@@ -1772,6 +1811,13 @@ fn inset_geometry(
 /// What a shadow band `band` wide on each side adds to a length: twice the band, saturating.
 fn band_span(band: u32) -> u32 {
     band.saturating_mul(2)
+}
+
+/// Test builds only: whether `WINIT_CLIENT_INSET_LOG` is set, to log each configure, window
+/// geometry and size limits to stderr.
+fn test_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WINIT_CLIENT_INSET_LOG").is_some())
 }
 
 /// The surface size around a window geometry of `size`: a shadow band `band` wide on each side.
