@@ -17,11 +17,12 @@ use sctk::data_device_manager::data_device::DataDevice;
 use sctk::seat::pointer::{ThemeSpec, ThemedPointer};
 use sctk::seat::{Capability as SeatCapability, SeatHandler, SeatState};
 
-use crate::event::WindowEvent;
+use crate::dpi::LogicalPosition;
+use crate::event::{Touch, TouchPhase, WindowEvent};
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::window::state::TextInputLeft;
-use crate::platform_impl::wayland::WindowId;
+use crate::platform_impl::wayland::{self, DeviceId, WindowId};
 
 mod dnd;
 mod keyboard;
@@ -39,8 +40,58 @@ pub use text_input::{
 pub(crate) use text_input::{reset_ime_with_fence, TextInputData};
 
 use keyboard::{KeyboardData, KeyboardState};
+use pointer::with_window_origin;
 use text_input::push_ime_teardown;
 use touch::TouchPoint;
+
+impl WinitState {
+    /// The edge of the window `window_id` moved inside its surface from `previous` to `current`
+    /// (its shadow band came or went): the pointers and touch points on it are at another place of
+    /// the surface now, which the compositor need not tell. Reports each as a normal move.
+    pub(crate) fn window_origin_moved(
+        &mut self,
+        window_id: WindowId,
+        previous: LogicalPosition<f64>,
+        current: LogicalPosition<f64>,
+        scale_factor: f64,
+    ) {
+        if previous == current {
+            return;
+        }
+
+        let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
+        for seat_state in self.seats.values_mut() {
+            let position = seat_state
+                .pointer
+                .as_ref()
+                .map(|pointer| pointer.pointer().winit_data())
+                .filter(|data| data.focused_window() == Some(window_id))
+                .and_then(|data| data.window_origin_moved(previous, current));
+            if let Some(position) = position {
+                let position = position.to_physical(scale_factor);
+                self.events_sink
+                    .push_window_event(WindowEvent::CursorMoved { device_id, position }, window_id);
+            }
+
+            for (id, point) in seat_state.touch_map.iter_mut() {
+                if wayland::make_wid(&point.surface) != window_id {
+                    continue;
+                }
+                point.location = with_window_origin(point.location, previous, current);
+                self.events_sink.push_window_event(
+                    WindowEvent::Touch(Touch {
+                        device_id,
+                        phase: TouchPhase::Moved,
+                        location: point.location.to_physical(scale_factor),
+                        force: None,
+                        id: *id as u64,
+                    }),
+                    window_id,
+                );
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct WinitSeatState {
