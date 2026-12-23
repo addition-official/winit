@@ -634,7 +634,7 @@ impl WindowState {
 
     /// The band for a window in the state `configure` describes.
     fn inset_for(&self, configure: &WindowConfigure) -> u32 {
-        if Self::is_stateless(configure) && !self.shows_frame() {
+        if has_band(configure.state) && !self.shows_frame() {
             self.client_inset
         } else {
             0
@@ -1769,6 +1769,19 @@ fn inset_geometry(
     )
 }
 
+/// Whether a window in `state` floats, so it keeps its shadow band: not maximized, not
+/// fullscreen, and tiled on no edge. A window tiled to a half or a quarter of the screen has
+/// some edges tiled and not others, which `WindowConfigure::is_tiled` (all four edges) misses.
+fn has_band(state: XdgWindowState) -> bool {
+    let fills_or_tiles = XdgWindowState::MAXIMIZED
+        | XdgWindowState::FULLSCREEN
+        | XdgWindowState::TILED_LEFT
+        | XdgWindowState::TILED_RIGHT
+        | XdgWindowState::TILED_TOP
+        | XdgWindowState::TILED_BOTTOM;
+    !state.intersects(fills_or_tiles)
+}
+
 /// What a shadow band `band` wide on each side adds to a length: twice the band, saturating.
 fn band_span(band: u32) -> u32 {
     band.saturating_mul(2)
@@ -1929,6 +1942,25 @@ mod client_inset_tests {
             let (width, height) = bounds_with_band((bound(1), bound(u32::MAX)), band);
             assert_eq!((width, height), (bound(u32::MAX), bound(u32::MAX)), "a band of {band}");
         }
+    }
+
+    #[test]
+    fn a_window_tiled_on_any_edge_has_no_band() {
+        use XdgWindowState as S;
+        let tiled = [
+            ("left half", S::TILED_LEFT | S::TILED_TOP | S::TILED_BOTTOM),
+            ("right half", S::TILED_RIGHT | S::TILED_TOP | S::TILED_BOTTOM),
+            ("top-left quarter", S::TILED_LEFT | S::TILED_TOP),
+            ("one edge", S::TILED_BOTTOM),
+            ("all four edges", S::TILED),
+            ("maximized", S::MAXIMIZED),
+            ("fullscreen", S::FULLSCREEN),
+        ];
+        for (name, state) in tiled {
+            assert!(!has_band(state | S::ACTIVATED), "{name}: no band");
+        }
+        assert!(has_band(S::empty()), "floating: the band");
+        assert!(has_band(S::ACTIVATED | S::RESIZING), "floating while focused or resized");
     }
 
     #[test]
