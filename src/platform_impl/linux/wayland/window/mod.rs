@@ -32,7 +32,7 @@ use super::event_loop::sink::EventSink;
 use super::output::MonitorHandle;
 use super::state::WinitState;
 use super::types::xdg_activation::XdgActivationTokenData;
-use super::{ActiveEventLoop, WaylandError, WindowId};
+use super::{ActiveEventLoop, DeviceId, WaylandError, WindowId};
 
 pub(crate) mod state;
 
@@ -419,7 +419,7 @@ impl Window {
 
     #[inline]
     pub fn set_decorations(&self, decorate: bool) {
-        self.window_state.lock().unwrap().set_decorate(decorate)
+        self.follow_window_origin(|state| state.set_decorate(decorate));
     }
 
     #[inline]
@@ -429,11 +429,37 @@ impl Window {
 
     #[inline]
     pub fn set_client_inset(&self, inset: u32) {
-        let mut state = self.window_state.lock().unwrap();
-        if state.set_client_inset(inset) {
-            drop(state);
+        if self.follow_window_origin(|state| state.set_client_inset(inset)) {
             self.request_redraw();
         }
+    }
+
+    /// Applies `change`, which may turn the shadow band on, off or to another width, and reports
+    /// the pointers on the window where they are on its surface then.
+    fn follow_window_origin<T>(&self, change: impl FnOnce(&mut WindowState) -> T) -> T {
+        let mut state = self.window_state.lock().unwrap();
+        let previous = state.window_origin();
+        let changed = change(&mut state);
+        let positions = state.window_origin_moved(previous);
+        let scale_factor = state.scale_factor();
+        drop(state);
+
+        if !positions.is_empty() {
+            let device_id =
+                crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
+            let mut sink = self.window_events_sink.lock().unwrap();
+            for position in positions {
+                let position = position.to_physical(scale_factor);
+                sink.push_window_event(
+                    WindowEvent::CursorMoved { device_id, position },
+                    self.window_id,
+                );
+            }
+            drop(sink);
+            self.event_loop_awakener.ping();
+        }
+
+        changed
     }
 
     #[inline]

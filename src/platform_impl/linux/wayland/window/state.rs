@@ -620,6 +620,23 @@ impl WindowState {
         }
     }
 
+    /// Where the window's visible edge begins on its surface: inside the shadow band in effect.
+    pub fn window_origin(&self) -> LogicalPosition<f64> {
+        let (origin, _) = inset_geometry((0, 0), self.size, self.client_inset());
+        LogicalPosition::<i32>::from(origin).cast()
+    }
+
+    /// The window's visible edge moved inside its surface from `previous`: where the pointers on
+    /// the window are now.
+    pub fn window_origin_moved(&self, previous: LogicalPosition<f64>) -> Vec<LogicalPosition<f64>> {
+        let origin = self.window_origin();
+        let mut positions = Vec::new();
+        self.apply_on_pointer(|_, data| {
+            positions.extend(data.window_origin_moved(previous, origin));
+        });
+        positions
+    }
+
     /// Ask for a shadow band of `inset` logical pixels. The surface keeps its size, so the
     /// window's visible edge moves in by the band. Returns whether anything changed.
     pub fn set_client_inset(&mut self, inset: u32) -> bool {
