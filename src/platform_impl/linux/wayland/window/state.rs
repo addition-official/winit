@@ -587,11 +587,16 @@ impl WindowState {
         if test_log() {
             let configure = self.last_configure.as_ref().unwrap();
             eprintln!(
-                "[client-inset] configure: maximized={} fullscreen={} tiled={} \
-                 suggested_size={:?} suggested_bounds={:?} -> inset={} surface={}x{} resized={}",
+                "[client-inset] configure: maximized={} fullscreen={} tiled(all four)={} \
+                 tiled_edges=[{}{}{}{}] suggested_size={:?} suggested_bounds={:?} -> inset={} \
+                 surface={}x{} resized={}",
                 configure.is_maximized(),
                 configure.is_fullscreen(),
                 configure.is_tiled(),
+                if configure.is_tiled_left() { "left " } else { "" },
+                if configure.is_tiled_right() { "right " } else { "" },
+                if configure.is_tiled_top() { "top " } else { "" },
+                if configure.is_tiled_bottom() { "bottom" } else { "" },
                 configure.new_size,
                 configure.suggested_bounds,
                 self.client_inset(),
