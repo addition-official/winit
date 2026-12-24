@@ -365,22 +365,17 @@ impl WindowHandler for WinitState {
         };
 
         // Populate the configure to the window.
-        let mut window_state = self
+        self.window_compositor_updates[pos].resized |= self
             .windows
             .get_mut()
             .get_mut(&window_id)
             .expect("got configure for dead window.")
             .lock()
-            .unwrap();
-        let previous_origin = window_state.window_origin();
-        self.window_compositor_updates[pos].resized |=
-            window_state.configure(configure, &self.shm, &self.subcompositor_state);
-        let origin = window_state.window_origin();
-        let scale_factor = window_state.scale_factor();
-        drop(window_state);
+            .unwrap()
+            .configure(configure, &self.shm, &self.subcompositor_state);
 
-        // The shadow band came or went: a resting pointer is elsewhere on the surface now.
-        self.window_origin_moved(window_id, previous_origin, origin, scale_factor);
+        // The shadow band may have come or gone: a resting pointer is elsewhere on the surface now.
+        self.follow_window_origins();
 
         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
         // users, since it can break a lot of things, thus it'll ask users to redraw instead.

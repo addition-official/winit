@@ -32,7 +32,7 @@ use super::event_loop::sink::EventSink;
 use super::output::MonitorHandle;
 use super::state::WinitState;
 use super::types::xdg_activation::XdgActivationTokenData;
-use super::{ActiveEventLoop, DeviceId, WaylandError, WindowId};
+use super::{ActiveEventLoop, WaylandError, WindowId};
 
 pub(crate) mod state;
 
@@ -434,28 +434,16 @@ impl Window {
         }
     }
 
-    /// Applies `change`, which may turn the shadow band on, off or to another width, and reports
-    /// the pointers on the window where they are on its surface then.
+    /// Applies `change`, which may turn the shadow band on, off or to another width, and wakes the
+    /// event loop to move the pointers and touch points on the window along: it owns them.
     fn follow_window_origin<T>(&self, change: impl FnOnce(&mut WindowState) -> T) -> T {
         let mut state = self.window_state.lock().unwrap();
         let previous = state.window_origin();
         let changed = change(&mut state);
-        let positions = state.window_origin_moved(previous);
-        let scale_factor = state.scale_factor();
+        let moved = state.window_origin() != previous;
         drop(state);
 
-        if !positions.is_empty() {
-            let device_id =
-                crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
-            let mut sink = self.window_events_sink.lock().unwrap();
-            for position in positions {
-                let position = position.to_physical(scale_factor);
-                sink.push_window_event(
-                    WindowEvent::CursorMoved { device_id, position },
-                    self.window_id,
-                );
-            }
-            drop(sink);
+        if moved {
             self.event_loop_awakener.ping();
         }
 
