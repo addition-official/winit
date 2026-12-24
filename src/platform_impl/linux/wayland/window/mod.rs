@@ -462,25 +462,24 @@ impl Window {
 
     #[inline]
     pub fn set_client_inset(&self, inset: u32) {
-        if self.follow_window_origin(|state| state.set_client_inset(inset)) {
-            self.request_redraw();
-        }
+        self.follow_window_origin(|state| state.set_client_inset(inset));
     }
 
-    /// Applies `change`, which may turn the shadow band on, off or to another width, and wakes the
-    /// event loop to move the pointers and touch points on the window along: it owns them.
-    fn follow_window_origin<T>(&self, change: impl FnOnce(&mut WindowState) -> T) -> T {
+    /// Applies `change`, which may turn the shadow band on, off or to another width. When it does,
+    /// asks for a redraw, whose commit applies the new window geometry, and wakes the event loop to
+    /// move the pointers and touch points on the window along: it owns them.
+    fn follow_window_origin(&self, change: impl FnOnce(&mut WindowState)) {
         let mut state = self.window_state.lock().unwrap();
         let previous = state.window_origin();
-        let changed = change(&mut state);
+        change(&mut state);
         let moved = state.window_origin() != previous;
         drop(state);
 
         if moved {
+            self.request_redraw();
+            // A redraw asked for before doesn't wake the loop again.
             self.event_loop_awakener.ping();
         }
-
-        changed
     }
 
     #[inline]

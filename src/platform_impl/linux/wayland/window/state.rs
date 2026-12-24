@@ -252,6 +252,9 @@ pub struct WindowState {
     /// winit's frame; see [`Self::client_inset`].
     client_inset: u32,
 
+    /// The shadow band the size limits the compositor has were sent for.
+    size_limits_band: u32,
+
     /// Where the window's edge was on its surface when the pointers and touch points on the window
     /// were last moved with it; see [`Self::take_window_origin_move`].
     followed_origin: LogicalPosition<f64>,
@@ -337,6 +340,7 @@ impl WindowState {
             cursor_visible: true,
             decorate: true,
             client_inset: 0,
+            size_limits_band: 0,
             followed_origin: LogicalPosition::default(),
             fractional_scale,
             frame: None,
@@ -489,7 +493,6 @@ impl WindowState {
         // The compositor sizes the window geometry, inside the shadow band; the surface has the
         // band around it.
         let band = self.inset_for(&configure);
-        let previous_band = self.client_inset();
 
         let (mut new_size, constrain) = if let Some(frame) = self.frame.as_mut() {
             // Configure the window states.
@@ -577,12 +580,7 @@ impl WindowState {
 
         // NOTE: Set the configure before doing a resize, since we query it during it.
         self.last_configure = Some(configure);
-
-        // Maximizing, tiling or restoring the window turns the band off or on: the size limits the
-        // compositor has exclude the band in effect.
-        if self.client_inset() != previous_band {
-            self.send_size_limits();
-        }
+        self.follow_band_with_size_limits();
 
         if state_change_requires_resize || new_size != self.inner_size() {
             self.resize(new_size);
@@ -645,15 +643,14 @@ impl WindowState {
     }
 
     /// Ask for a shadow band of `inset` logical pixels. The surface keeps its size, so the
-    /// window's visible edge moves in by the band. Returns whether anything changed.
-    pub fn set_client_inset(&mut self, inset: u32) -> bool {
+    /// window's visible edge moves in by the band.
+    pub fn set_client_inset(&mut self, inset: u32) {
         if inset == self.client_inset {
-            return false;
+            return;
         }
         self.client_inset = inset;
         self.resize(self.size);
-        self.send_size_limits();
-        true
+        self.follow_band_with_size_limits();
     }
 
     /// The band for a window in the state `configure` describes.
@@ -1074,7 +1071,7 @@ impl WindowState {
             .unwrap_or(size);
 
         self.min_inner_size = size;
-        self.send_size_limits();
+        self.send_min_size();
     }
 
     /// Set maximum inner window size.
@@ -1087,14 +1084,30 @@ impl WindowState {
         });
 
         self.max_inner_size = size;
-        self.send_size_limits();
+        self.send_max_size();
     }
 
-    /// Tells the compositor the minimum and maximum sizes, which are for the window geometry:
-    /// without the shadow band in effect ([`Self::client_inset`]).
-    fn send_size_limits(&mut self) {
+    /// Tells the compositor the minimum and maximum sizes again when the shadow band in effect is
+    /// not the one they were sent for: a configure, the application's band and winit's frame each
+    /// turn it on or off.
+    fn follow_band_with_size_limits(&mut self) {
         let band = self.client_inset();
-        self.window.set_min_size(Some(without_band(self.min_inner_size, band).into()));
+        if band != self.size_limits_band {
+            self.size_limits_band = band;
+            self.send_min_size();
+            self.send_max_size();
+        }
+    }
+
+    /// The minimum size is for the window geometry: without the shadow band in effect.
+    fn send_min_size(&self) {
+        let size = without_band(self.min_inner_size, self.client_inset());
+        self.window.set_min_size(Some(size.into()));
+    }
+
+    /// The maximum size, for the window geometry as the minimum is.
+    fn send_max_size(&self) {
+        let band = self.client_inset();
         self.window.set_max_size(self.max_inner_size.map(|size| without_band(size, band).into()));
     }
 
@@ -1256,6 +1269,7 @@ impl WindowState {
             frame.set_hidden(!decorate);
             // Force the resize.
             self.resize(self.size);
+            self.follow_band_with_size_limits();
         }
     }
 
@@ -1828,9 +1842,10 @@ fn bounds_with_band(
 }
 
 /// The window geometry's size inside a surface of `size` with a shadow band `band` wide on each
-/// side, at least one pixel: the inverse of [`with_band`].
+/// side: the inverse of [`with_band`]. A length keeps at least one pixel, and 0 stays 0, as it
+/// means no limit in a minimum or maximum size.
 fn without_band(size: LogicalSize<u32>, band: u32) -> LogicalSize<u32> {
-    let shrink = |length: u32| length.saturating_sub(band_span(band)).max(1);
+    let shrink = |length: u32| length.saturating_sub(band_span(band)).max(length.min(1));
     (shrink(size.width), shrink(size.height)).into()
 }
 

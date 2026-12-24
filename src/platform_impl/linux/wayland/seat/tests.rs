@@ -31,6 +31,12 @@ const POINTER: u32 = 1;
 const TOUCH: u32 = 4;
 /// `xdg_toplevel.state.maximized`.
 const MAXIMIZED: u32 = 1;
+/// The opcodes of `xdg_toplevel`'s size limits.
+const SET_MAX_SIZE: u32 = 7;
+const SET_MIN_SIZE: u32 = 8;
+
+/// The opcode of a size limit and its size.
+type SizeLimit = (u32, [u32; 2]);
 
 /// The compositor's end of the connection. It answers the requests that wait for an answer and
 /// remembers the objects the client makes, so a test can send events to them.
@@ -38,6 +44,8 @@ const MAXIMIZED: u32 = 1;
 struct Compositor {
     stream: Arc<Mutex<UnixStream>>,
     objects: Arc<Mutex<Vec<(&'static str, u32)>>>,
+    /// The size limits as they were sent, each with its toplevel.
+    size_limits: Arc<Mutex<Vec<(u32, SizeLimit)>>>,
 }
 
 /// Hangs up when it goes, also when its thread panics: the client's next roundtrip then fails, and
@@ -56,6 +64,7 @@ impl Compositor {
         let this = Self {
             stream: Arc::new(Mutex::new(stream.try_clone().unwrap())),
             objects: Default::default(),
+            size_limits: Default::default(),
         };
         let compositor = this.clone();
         let hang_up = HangUp(stream.try_clone().unwrap());
@@ -68,7 +77,12 @@ impl Compositor {
                 let mut body = vec![0; (words[1] >> 16) as usize - header.len()];
                 stream.read_exact(&mut body).unwrap();
                 let interface = interfaces.get(&words[0]).copied().unwrap_or_default();
-                compositor.request(&mut interfaces, interface, words[1] & 0xffff, &body);
+                let opcode = words[1] & 0xffff;
+                if interface == "xdg_toplevel" && [SET_MAX_SIZE, SET_MIN_SIZE].contains(&opcode) {
+                    let size = self::words(&body).try_into().unwrap();
+                    compositor.size_limits.lock().unwrap().push((words[0], (opcode, size)));
+                }
+                compositor.request(&mut interfaces, interface, opcode, &body);
             }
         });
         this
@@ -248,6 +262,14 @@ impl Client {
         self.compositor.send(self.compositor.object("xdg_surface", window), 0, &[1]);
     }
 
+    /// The minimum and maximum sizes sent for a window since the last call.
+    fn size_limits(&mut self, window: usize) -> Vec<SizeLimit> {
+        self.queue.roundtrip(&mut self.state).unwrap();
+        let toplevel = self.compositor.object("xdg_toplevel", window);
+        let sent = std::mem::take(&mut *self.compositor.size_limits.lock().unwrap());
+        sent.into_iter().filter(|(object, _)| *object == toplevel).map(|(_, limit)| limit).collect()
+    }
+
     fn touch_down(&mut self, window: usize, id: u32, at: (i32, i32)) {
         let surface = self.surface(window);
         self.touch(0, &[1, 0, surface, id, fixed(at.0), fixed(at.1)]);
@@ -334,4 +356,71 @@ fn a_configure_after_a_setter_moves_a_touch_point_by_its_own_change_only() {
     let touched = |x, y| (0, Some((7, MOVED)), (x, y));
     assert_eq!(client.take_events(), [touched(100., 50.), touched(140., 90.)]);
     assert_eq!(client.take_events(), []);
+}
+
+#[test]
+fn touch_points_follow_a_band_that_winits_frame_takes_off_and_gives_back() {
+    let Some(mut client) = Client::new() else { return };
+    client.windows[0].set_client_inset(26);
+    client.touch_down(0, 7, (126, 76));
+    client.touch_down(1, 8, (100, 50));
+    client.take_events();
+
+    let moved = |x, y| [(0, Some((7, MOVED)), (x, y))];
+    client.windows[0].set_decorations(true);
+    assert_eq!(client.take_events(), moved(100., 50.), "the frame shows");
+    client.configure(0, &[]);
+    assert_eq!(client.take_events(), [], "nothing is left for the configure");
+    client.windows[0].set_decorations(false);
+    assert_eq!(client.take_events(), moved(126., 76.), "the frame is hidden");
+}
+
+#[test]
+fn the_size_limits_leave_out_the_band_in_effect() {
+    let Some(mut client) = Client::new() else { return };
+    client.windows[0].set_client_inset(26);
+    client.windows[0].set_min_inner_size(Some(LogicalSize::new(452, 352).into()));
+    client.windows[0].set_max_inner_size(Some(LogicalSize::new(952, 752).into()));
+    client.size_limits(0);
+
+    let whole = [(SET_MIN_SIZE, [452, 352]), (SET_MAX_SIZE, [952, 752])];
+    let inside = [(SET_MIN_SIZE, [400, 300]), (SET_MAX_SIZE, [900, 700])];
+    client.windows[0].set_decorations(true);
+    assert_eq!(client.size_limits(0), whole, "winit's frame shows, without a band");
+    client.configure(0, &[]);
+    client.take_events();
+    assert_eq!(client.size_limits(0), [], "sent already");
+    client.windows[0].set_decorations(false);
+    assert_eq!(client.size_limits(0), inside, "the frame is hidden, and the band is back");
+    client.configure(0, &[MAXIMIZED]);
+    client.take_events();
+    assert_eq!(client.size_limits(0), whole, "maximized");
+}
+
+#[test]
+fn a_size_without_a_limit_stays_without_one() {
+    let Some(mut client) = Client::new() else { return };
+    client.size_limits(0);
+    // Without a band, each setter sends its own size, as it is; 0 is "no maximum".
+    client.windows[0].set_max_inner_size(Some(LogicalSize::new(800, 0).into()));
+    assert_eq!(client.size_limits(0), [(SET_MAX_SIZE, [800, 0])]);
+    client.windows[0].set_min_inner_size(Some(LogicalSize::new(452, 352).into()));
+    assert_eq!(client.size_limits(0), [(SET_MIN_SIZE, [452, 352])]);
+    client.windows[0].set_client_inset(26);
+    assert_eq!(client.size_limits(0), [(SET_MIN_SIZE, [400, 300]), (SET_MAX_SIZE, [748, 0])]);
+}
+
+#[test]
+fn a_setter_that_moves_the_window_geometry_asks_for_a_redraw() {
+    let Some(mut client) = Client::new() else { return };
+    let id = client.windows[0].id();
+    let requests = client.state.window_requests.get_mut()[&id].clone();
+    requests.take_redraw_requested();
+    // The geometry applies with the next commit, which the redraw makes.
+    client.windows[0].set_client_inset(26);
+    assert!(requests.take_redraw_requested(), "the band");
+    client.windows[0].set_decorations(true);
+    assert!(requests.take_redraw_requested(), "winit's frame in its place");
+    client.windows[0].set_decorations(false);
+    assert!(requests.take_redraw_requested(), "and the band back");
 }
