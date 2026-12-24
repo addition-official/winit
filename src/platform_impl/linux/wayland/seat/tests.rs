@@ -1,0 +1,303 @@
+//! The seat handlers, driven through a real connection by a compositor just large enough for them.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use sctk::reexports::client::globals::registry_queue_init;
+use sctk::reexports::client::protocol::wl_surface::WlSurface;
+use sctk::reexports::client::{Connection, EventQueue, QueueHandle};
+use sctk::shell::xdg::window::WindowDecorations;
+use sctk::shell::WaylandSurface;
+
+use crate::dpi::{LogicalSize, PhysicalPosition};
+use crate::event::{Event, TouchPhase, WindowEvent};
+use crate::platform_impl::wayland::state::WinitState;
+use crate::platform_impl::wayland::window::{WindowRequests, WindowState};
+use crate::platform_impl::wayland::{make_wid, WindowId};
+
+/// The globals the compositor has: the ones a window needs, and a seat.
+const GLOBALS: [(&str, u32); 4] =
+    [("wl_compositor", 4), ("wl_shm", 1), ("xdg_wm_base", 2), ("wl_seat", 5)];
+/// `wl_seat.capability`: a pointer and a touch screen.
+const CAPABILITIES: u32 = 1 | 4;
+/// `xdg_toplevel.state.maximized`.
+const MAXIMIZED: u32 = 1;
+
+/// The compositor's end of the connection. It answers the requests that wait for an answer and
+/// remembers the objects the client makes, so a test can send events to them.
+#[derive(Clone)]
+struct Compositor {
+    stream: Arc<Mutex<UnixStream>>,
+    objects: Arc<Mutex<Vec<(&'static str, u32)>>>,
+}
+
+impl Compositor {
+    /// Serves `stream` on a thread until the client hangs up.
+    fn serve(mut stream: UnixStream) -> Self {
+        let this = Self {
+            stream: Arc::new(Mutex::new(stream.try_clone().unwrap())),
+            objects: Default::default(),
+        };
+        let compositor = this.clone();
+        std::thread::spawn(move || {
+            let mut interfaces = HashMap::from([(1, "wl_display")]);
+            let mut header = [0; 8];
+            while stream.read_exact(&mut header).is_ok() {
+                let words = words(&header);
+                let mut body = vec![0; (words[1] >> 16) as usize - header.len()];
+                stream.read_exact(&mut body).unwrap();
+                let interface = interfaces.get(&words[0]).copied().unwrap_or_default();
+                compositor.request(&mut interfaces, interface, words[1] & 0xffff, &body);
+            }
+        });
+        this
+    }
+
+    fn request(
+        &self,
+        interfaces: &mut HashMap<u32, &'static str>,
+        interface: &str,
+        opcode: u32,
+        body: &[u8],
+    ) {
+        let args = words(body);
+        let made = match (interface, opcode) {
+            // sync: done, and the callback's id is free again.
+            ("wl_display", 0) => {
+                self.send(args[0], 0, &[0]);
+                self.send(1, 1, &[args[0]]);
+                return;
+            },
+            ("wl_display", 1) => {
+                for (name, (interface, version)) in GLOBALS.iter().enumerate() {
+                    let mut text = interface.as_bytes().to_vec();
+                    text.resize(text.len() / 4 * 4 + 4, 0);
+                    let mut global = vec![name as u32, interface.len() as u32 + 1];
+                    global.extend(words(&text));
+                    global.push(*version);
+                    self.send(args[0], 0, &global);
+                }
+                "wl_registry"
+            },
+            // bind: the new id comes last.
+            ("wl_registry", 0) => {
+                let (interface, _) = GLOBALS[args[0] as usize];
+                if interface == "wl_seat" {
+                    self.send(args[args.len() - 1], 0, &[CAPABILITIES]);
+                }
+                interface
+            },
+            ("wl_compositor", 0) => "wl_surface",
+            ("xdg_wm_base", 2) => "xdg_surface",
+            ("xdg_surface", 1) => "xdg_toplevel",
+            ("wl_seat", 0) => "wl_pointer",
+            ("wl_seat", 2) => "wl_touch",
+            _ => return,
+        };
+        let id = if interface == "wl_registry" { args[args.len() - 1] } else { args[0] };
+        interfaces.insert(id, made);
+        self.objects.lock().unwrap().push((made, id));
+    }
+
+    fn send(&self, object: u32, opcode: u32, args: &[u32]) {
+        let size = (8 + 4 * args.len()) as u32;
+        let message = [object, size << 16 | opcode].into_iter().chain(args.iter().copied());
+        let message: Vec<u8> = message.flat_map(u32::to_ne_bytes).collect();
+        self.stream.lock().unwrap().write_all(&message).unwrap();
+    }
+
+    /// The `n`th object of `interface` the client made.
+    fn object(&self, interface: &str, n: usize) -> u32 {
+        let objects = self.objects.lock().unwrap();
+        objects.iter().filter(|(made, _)| *made == interface).nth(n).unwrap().1
+    }
+}
+
+fn words(bytes: &[u8]) -> Vec<u32> {
+    bytes.chunks_exact(4).map(|word| u32::from_ne_bytes(word.try_into().unwrap())).collect()
+}
+
+/// `wl_fixed` of a whole number.
+fn fixed(value: i32) -> u32 {
+    (value * 256) as u32
+}
+
+/// A position an event told: the window, the touch point and its phase (`None` for the pointer),
+/// and where on the window's surface.
+type Told = (usize, Option<(u64, TouchPhase)>, (f64, f64));
+
+/// The client's side: winit's state with two windows, and the events it queued.
+struct Client {
+    compositor: Compositor,
+    queue: EventQueue<WinitState>,
+    state: WinitState,
+    windows: Vec<WindowId>,
+    _event_loop: calloop::EventLoop<'static, WinitState>,
+}
+
+impl Client {
+    fn new() -> Self {
+        let (client, server) = UnixStream::pair().unwrap();
+        let compositor = Compositor::serve(server);
+        let connection = Connection::from_socket(client).unwrap();
+        let (globals, queue) = registry_queue_init(&connection).unwrap();
+        let handle: QueueHandle<WinitState> = queue.handle();
+        let event_loop = calloop::EventLoop::try_new().unwrap();
+        let state = WinitState::new(&connection, &globals, &handle, event_loop.handle()).unwrap();
+        let mut this =
+            Self { compositor, queue, state, windows: Vec::new(), _event_loop: event_loop };
+        this.take_events();
+        for _ in 0..2 {
+            this.open_window(&connection, &handle);
+        }
+        this
+    }
+
+    fn open_window(&mut self, connection: &Connection, handle: &QueueHandle<WinitState>) {
+        let surface: WlSurface = self.state.compositor_state.create_surface(handle);
+        let decorations = WindowDecorations::RequestClient;
+        let window = self.state.xdg_shell.create_window(surface.clone(), decorations, handle);
+        let size = LogicalSize::new(800., 600.).into();
+        let mut window_state =
+            WindowState::new(connection.clone(), handle, &self.state, size, window.clone(), None);
+        window_state.set_decorate(false);
+        window.commit();
+
+        let id = make_wid(&surface);
+        self.state.windows.get_mut().insert(id, Arc::new(Mutex::new(window_state)));
+        let requests =
+            WindowRequests { closed: AtomicBool::new(false), redraw_requested: false.into() };
+        self.state.window_requests.get_mut().insert(id, Arc::new(requests));
+        self.windows.push(id);
+        self.take_events();
+        self.configure(self.windows.len() - 1, &[]);
+    }
+
+    /// Takes in what the compositor sent, and returns the positions told since the last call, as
+    /// the event loop delivers them.
+    fn take_events(&mut self) -> Vec<Told> {
+        self.queue.roundtrip(&mut self.state).unwrap();
+        self.state.follow_window_origins();
+        let events = std::mem::take(&mut self.state.events_sink.window_events);
+        events
+            .into_iter()
+            .filter_map(|event| {
+                let (Event::WindowEvent { window_id, event }, _) = event.into_deliverable()? else {
+                    return None;
+                };
+                let window = self.windows.iter().position(|id| *id == window_id.0)?;
+                let at = |position: PhysicalPosition<f64>| (position.x, position.y);
+                match event {
+                    WindowEvent::CursorMoved { position, .. } => Some((window, None, at(position))),
+                    WindowEvent::Touch(touch) => {
+                        Some((window, Some((touch.id, touch.phase)), at(touch.location)))
+                    },
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// The application asks for a shadow band `inset` wide.
+    fn set_client_inset(&mut self, window: usize, inset: u32) {
+        let window = &self.state.windows.get_mut()[&self.windows[window]];
+        window.lock().unwrap().set_client_inset(inset);
+    }
+
+    fn configure(&mut self, window: usize, states: &[u32]) {
+        let mut args = vec![800, 600, 4 * states.len() as u32];
+        args.extend(states);
+        self.compositor.send(self.compositor.object("xdg_toplevel", window), 0, &args);
+        self.compositor.send(self.compositor.object("xdg_surface", window), 0, &[1]);
+    }
+
+    fn touch_down(&mut self, window: usize, id: u32, at: (i32, i32)) {
+        let surface = self.surface(window);
+        self.touch(0, &[1, 0, surface, id, fixed(at.0), fixed(at.1)]);
+    }
+
+    fn touch(&mut self, opcode: u32, args: &[u32]) {
+        let touch = self.compositor.object("wl_touch", 0);
+        self.compositor.send(touch, opcode, args);
+        self.compositor.send(touch, 3, &[]);
+    }
+
+    /// The surface of a window: the client makes others for its cursors, before or after.
+    fn surface(&self, window: usize) -> u32 {
+        use sctk::reexports::client::Proxy;
+        let windows = self.state.windows.borrow();
+        let window = windows[&self.windows[window]].lock().unwrap();
+        window.window.wl_surface().id().protocol_id()
+    }
+}
+
+const MOVED: TouchPhase = TouchPhase::Moved;
+
+#[test]
+fn touch_points_and_the_pointer_follow_a_band_the_application_changes() {
+    let mut client = Client::new();
+    client.touch_down(0, 7, (100, 50));
+    client.touch_down(1, 8, (100, 50));
+    let pointer = client.compositor.object("wl_pointer", 0);
+    let surface = client.surface(0);
+    client.compositor.send(pointer, 0, &[1, surface, fixed(300), fixed(20)]);
+    client.compositor.send(pointer, 5, &[]);
+    let started = |window, id| (window, Some((id, TouchPhase::Started)), (100., 50.));
+    assert_eq!(client.take_events(), [started(0, 7), started(1, 8), (0, None, (300., 20.))]);
+
+    // On, to another width, and off: each moves the points on this window once, and only those.
+    for (inset, touch, cursor) in [
+        (26, (126., 76.), (326., 46.)),
+        (12, (112., 62.), (312., 32.)),
+        (0, (100., 50.), (300., 20.)),
+    ] {
+        client.set_client_inset(0, inset);
+        let moved = [(0, None, cursor), (0, Some((7, MOVED)), touch)];
+        assert_eq!(client.take_events(), moved, "a band {inset} wide");
+        assert_eq!(client.take_events(), [], "a band {inset} wide: moved once");
+    }
+
+    // The next event of a point without a position of its own tells where the point is now.
+    client.set_client_inset(0, 26);
+    client.touch(1, &[2, 0, 7]);
+    client.touch(4, &[]);
+    assert_eq!(client.take_events(), [
+        (0, None, (326., 46.)),
+        (0, Some((7, MOVED)), (126., 76.)),
+        (0, Some((7, TouchPhase::Ended)), (126., 76.)),
+        (1, Some((8, TouchPhase::Cancelled)), (100., 50.)),
+    ]);
+}
+
+#[test]
+fn a_configure_after_a_setter_moves_a_touch_point_by_its_own_change_only() {
+    let mut client = Client::new();
+    client.touch_down(0, 7, (100, 50));
+    client.take_events();
+
+    // Still floating: the configure has nothing left to move.
+    client.set_client_inset(0, 26);
+    client.configure(0, &[]);
+    assert_eq!(client.take_events(), [(0, Some((7, MOVED)), (126., 76.))]);
+
+    // Maximized, which takes the band off, before the event loop saw the setter's new width.
+    client.set_client_inset(0, 12);
+    client.configure(0, &[MAXIMIZED]);
+    assert_eq!(client.take_events(), [(0, Some((7, MOVED)), (100., 50.))]);
+
+    // Another width while there is no band changes nothing until it is back.
+    client.set_client_inset(0, 30);
+    assert_eq!(client.take_events(), []);
+    client.configure(0, &[]);
+    assert_eq!(client.take_events(), [(0, Some((7, MOVED)), (130., 80.))]);
+
+    // A position the compositor sends after a setter is taken as it is.
+    client.set_client_inset(0, 0);
+    client.touch(2, &[0, 7, fixed(140), fixed(90)]);
+    let touched = |x, y| (0, Some((7, MOVED)), (x, y));
+    assert_eq!(client.take_events(), [touched(100., 50.), touched(140., 90.)]);
+    assert_eq!(client.take_events(), []);
+}

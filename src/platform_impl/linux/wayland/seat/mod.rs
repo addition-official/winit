@@ -27,6 +27,8 @@ use crate::platform_impl::wayland::{self, DeviceId, WindowId};
 mod dnd;
 mod keyboard;
 mod pointer;
+#[cfg(test)]
+mod tests;
 mod text_input;
 mod touch;
 
@@ -45,20 +47,37 @@ use text_input::push_ime_teardown;
 use touch::TouchPoint;
 
 impl WinitState {
+    /// Moves the pointers and touch points on each window whose edge moved inside its surface since
+    /// the last call. A configure moves the edge, and so do `set_client_inset` and
+    /// `set_decorations`, which run on the window's side and can't reach the touch points. Called
+    /// after a configure, before input is taken in, so a new position is never moved by an older
+    /// change, and before events are delivered.
+    pub(crate) fn follow_window_origins(&mut self) {
+        let moves: Vec<_> = self
+            .windows
+            .get_mut()
+            .iter()
+            .filter_map(|(window_id, window)| {
+                let mut window = window.lock().unwrap();
+                let (previous, current) = window.take_window_origin_move()?;
+                Some((*window_id, previous, current, window.scale_factor()))
+            })
+            .collect();
+        for (window_id, previous, current, scale_factor) in moves {
+            self.window_origin_moved(window_id, previous, current, scale_factor);
+        }
+    }
+
     /// The edge of the window `window_id` moved inside its surface from `previous` to `current`
     /// (its shadow band came or went): the pointers and touch points on it are at another place of
     /// the surface now, which the compositor need not tell. Reports each as a normal move.
-    pub(crate) fn window_origin_moved(
+    fn window_origin_moved(
         &mut self,
         window_id: WindowId,
         previous: LogicalPosition<f64>,
         current: LogicalPosition<f64>,
         scale_factor: f64,
     ) {
-        if previous == current {
-            return;
-        }
-
         let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
         for seat_state in self.seats.values_mut() {
             let position = seat_state

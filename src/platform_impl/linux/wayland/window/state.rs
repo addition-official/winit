@@ -1,5 +1,6 @@
 //! The state of the window, which is shared with the event-loop.
 
+use std::mem;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -251,6 +252,10 @@ pub struct WindowState {
     /// winit's frame; see [`Self::client_inset`].
     client_inset: u32,
 
+    /// Where the window's edge was on its surface when the pointers and touch points on the window
+    /// were last moved with it; see [`Self::take_window_origin_move`].
+    followed_origin: LogicalPosition<f64>,
+
     /// Min size.
     min_inner_size: LogicalSize<u32>,
     max_inner_size: Option<LogicalSize<u32>>,
@@ -332,6 +337,7 @@ impl WindowState {
             cursor_visible: true,
             decorate: true,
             client_inset: 0,
+            followed_origin: LogicalPosition::default(),
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
@@ -626,15 +632,16 @@ impl WindowState {
         LogicalPosition::<i32>::from(origin).cast()
     }
 
-    /// The window's visible edge moved inside its surface from `previous`: where the pointers on
-    /// the window are now.
-    pub fn window_origin_moved(&self, previous: LogicalPosition<f64>) -> Vec<LogicalPosition<f64>> {
+    /// The move of the window's visible edge inside its surface, from where to where, that the
+    /// pointers and touch points on the window have not followed yet. A configure and the setters
+    /// alike leave it here for `WinitState::follow_window_origins`, which owns those points, and it
+    /// is taken once, so a configure right after a setter moves nothing twice.
+    pub fn take_window_origin_move(
+        &mut self,
+    ) -> Option<(LogicalPosition<f64>, LogicalPosition<f64>)> {
         let origin = self.window_origin();
-        let mut positions = Vec::new();
-        self.apply_on_pointer(|_, data| {
-            positions.extend(data.window_origin_moved(previous, origin));
-        });
-        positions
+        let previous = mem::replace(&mut self.followed_origin, origin);
+        (previous != origin).then_some((previous, origin))
     }
 
     /// Ask for a shadow band of `inset` logical pixels. The surface keeps its size, so the
