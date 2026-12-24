@@ -249,7 +249,7 @@ pub struct WindowState {
 
     /// The shadow band, in logical pixels, the application draws around its own frame
     /// (`WindowExtWayland::set_client_inset`). Applies only while the window floats without
-    /// winit's frame; see [`Self::client_inset`].
+    /// decorations; see [`Self::client_inset`].
     client_inset: u32,
 
     /// The shadow band the size limits the compositor has were sent for.
@@ -615,7 +615,7 @@ impl WindowState {
     }
 
     /// The shadow band in effect, in logical pixels: the requested band while the window
-    /// floats without winit's frame, otherwise 0.
+    /// floats without decorations, winit's or the compositor's, otherwise 0.
     pub fn client_inset(&self) -> u32 {
         match self.last_configure.as_ref() {
             Some(configure) => self.inset_for(configure),
@@ -653,9 +653,12 @@ impl WindowState {
         self.follow_band_with_size_limits();
     }
 
-    /// The band for a window in the state `configure` describes.
+    /// The band for a window in the state `configure` describes. A window the compositor decorates
+    /// has none: its decorations go around the window geometry, which is the whole surface.
     fn inset_for(&self, configure: &WindowConfigure) -> u32 {
-        if has_band(configure.state) && !self.shows_frame() {
+        let undecorated =
+            configure.decoration_mode == DecorationMode::Client && !self.shows_frame();
+        if has_band(configure.state) && undecorated {
             self.client_inset
         } else {
             0
