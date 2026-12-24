@@ -52,6 +52,10 @@ impl WinitState {
     /// `set_decorations`, which run on the window's side and can't reach the touch points. Called
     /// after a configure, before input is taken in, so a new position is never moved by an older
     /// change, and before events are delivered.
+    ///
+    /// The new window geometry applies with the window's next commit. A position the compositor
+    /// sends before it has that commit may still be for the old one; it is reported as it came, and
+    /// the next one is right again.
     pub(crate) fn follow_window_origins(&mut self) {
         let moves: Vec<_> = self
             .windows
@@ -278,6 +282,8 @@ impl SeatHandler for WinitState {
                         touch.release();
                     }
                 }
+                // No event comes for them any more.
+                seat_state.touch_map.clear();
             },
             SeatCapability::Pointer => {
                 if let Some(relative_pointer) = seat_state.relative_pointer.take() {

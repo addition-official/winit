@@ -18,19 +18,23 @@ use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::window::{Window, WindowState};
 
 /// The globals the compositor has: the ones a window needs, the subcompositor winit's own frame is
-/// made of, and a seat.
-const GLOBALS: [(&str, u32); 5] = [
+/// made of, a seat, and server-side decorations.
+const GLOBALS: [(&str, u32); 6] = [
     ("wl_compositor", 4),
     ("wl_subcompositor", 1),
     ("wl_shm", 1),
     ("xdg_wm_base", 2),
     ("wl_seat", 5),
+    ("zxdg_decoration_manager_v1", 1),
 ];
 /// `wl_seat.capability`.
 const POINTER: u32 = 1;
 const TOUCH: u32 = 4;
 /// `xdg_toplevel.state.maximized`.
 const MAXIMIZED: u32 = 1;
+/// `zxdg_toplevel_decoration_v1.mode`.
+const CLIENT_SIDE: u32 = 1;
+const SERVER_SIDE: u32 = 2;
 /// The opcodes of `xdg_toplevel`'s size limits.
 const SET_MAX_SIZE: u32 = 7;
 const SET_MIN_SIZE: u32 = 8;
@@ -127,6 +131,7 @@ impl Compositor {
             ("xdg_surface", 1) => "xdg_toplevel",
             ("wl_seat", 0) => "wl_pointer",
             ("wl_seat", 2) => "wl_touch",
+            ("zxdg_decoration_manager_v1", 1) => "zxdg_toplevel_decoration_v1",
             _ => return,
         };
         let id = if interface == "wl_registry" { args[args.len() - 1] } else { args[0] };
@@ -262,6 +267,13 @@ impl Client {
         self.compositor.send(self.compositor.object("xdg_surface", window), 0, &[1]);
     }
 
+    /// The decorations the compositor settles on, and the configure that goes with them.
+    fn decorate(&mut self, window: usize, mode: u32) {
+        let decoration = self.compositor.object("zxdg_toplevel_decoration_v1", window);
+        self.compositor.send(decoration, 0, &[mode]);
+        self.configure(window, &[]);
+    }
+
     /// The minimum and maximum sizes sent for a window since the last call.
     fn size_limits(&mut self, window: usize) -> Vec<SizeLimit> {
         self.queue.roundtrip(&mut self.state).unwrap();
@@ -376,6 +388,16 @@ fn touch_points_follow_a_band_that_winits_frame_takes_off_and_gives_back() {
 }
 
 #[test]
+fn a_touch_screen_that_goes_away_takes_its_points_along() {
+    let Some(mut client) = Client::new() else { return };
+    client.touch_down(0, 7, (100, 50));
+    client.take_events();
+    client.compositor.send(client.compositor.object("wl_seat", 0), 0, &[POINTER]);
+    client.windows[0].set_client_inset(26);
+    assert_eq!(client.take_events(), []);
+}
+
+#[test]
 fn the_size_limits_leave_out_the_band_in_effect() {
     let Some(mut client) = Client::new() else { return };
     client.windows[0].set_client_inset(26);
@@ -423,4 +445,18 @@ fn a_setter_that_moves_the_window_geometry_asks_for_a_redraw() {
     assert!(requests.take_redraw_requested(), "winit's frame in its place");
     client.windows[0].set_decorations(false);
     assert!(requests.take_redraw_requested(), "and the band back");
+}
+
+#[test]
+fn a_window_the_compositor_decorates_has_no_band() {
+    let Some(mut client) = Client::new() else { return };
+    client.windows[0].set_client_inset(26);
+    client.touch_down(0, 7, (126, 76));
+    client.take_events();
+    client.decorate(0, SERVER_SIDE);
+    assert_eq!(client.take_events(), [(0, Some((7, MOVED)), (100., 50.))]);
+    assert_eq!(client.windows[0].client_inset(), 0);
+    client.decorate(0, CLIENT_SIDE);
+    client.take_events();
+    assert_eq!(client.windows[0].client_inset(), 26);
 }
